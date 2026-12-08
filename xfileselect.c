@@ -27,10 +27,11 @@
 #include <X11/keysym.h>
 #include <dirent.h>
 #include <poll.h>
-#include <time.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -151,8 +152,6 @@ static int fc_font_scale = FC_FONT_SCALE;
 #define FC_RESIZE_SETTLE_MS     80
 #endif
 
-#define MAX_FILES 1024
-
 // One directory entry. Type and size are filled in from readdir()'s d_type
 // where possible, otherwise by stat() the first time they are needed, and
 // then kept, so drawing and scrolling never touch the disk again.
@@ -177,8 +176,9 @@ typedef struct {
     int unit;               // text line height without spacing (13 = base size)
 
     char cwd[4096];
-    FCEntry files[MAX_FILES];
+    FCEntry *files;         // grows as needed, no fixed limit
     int file_count;
+    int file_cap;
     int selected;
     int scroll_offset;
     int visible_lines;
@@ -219,6 +219,7 @@ static void fc_load_files(FCContext *fc, const char *path);
 static void fc_draw(FCContext *fc);
 static void fc_handle_key(FCContext *fc, XKeyEvent *ev);
 static void fc_handle_click(FCContext *fc, XButtonEvent *ev);
+static void fc_activate(FCContext *fc);
 static void fc_run(FCContext *fc);
 static void fc_cleanup(FCContext *fc);
 static void fc_set_window_icon(Display *dpy, Window win);
@@ -243,9 +244,10 @@ static unsigned long fc_alloc_color(Display *dpy, int screen,
 
 static int compare_files(const void *a, const void *b) {
     const FCEntry *ea = a, *eb = b;
-    // ".." always first
-    if (strcmp(ea->name, "..") == 0) return -1;
-    if (strcmp(eb->name, "..") == 0) return 1;
+    // "." (folder mode only) first, then "..", then the rest by name
+    int ra = strcmp(ea->name, ".") == 0 ? 0 : strcmp(ea->name, "..") == 0 ? 1 : 2;
+    int rb = strcmp(eb->name, ".") == 0 ? 0 : strcmp(eb->name, "..") == 0 ? 1 : 2;
+    if (ra != rb) return ra - rb;
     return strcoll(ea->name, eb->name);
 }
 
@@ -391,9 +393,7 @@ static int fc_init(FCContext *fc, const char *start_path,
                       : xbf_create(fc->dpy, fc->win, &FC_FONT, FC_FONT_SCALE);
     if (!fc->txt) {
         fprintf(stderr, "xfileselect: could not upload the font\n");
-        XFreeGC(fc->dpy, fc->gc);
-        XDestroyWindow(fc->dpy, fc->win);
-        XCloseDisplay(fc->dpy);
+        fc_cleanup(fc);
         return -1;
     }
     fc->line_height = xbf_line_height(fc->txt) + FCU(fc, 2);
@@ -431,7 +431,7 @@ static int fc_init(FCContext *fc, const char *start_path,
     }
 
     if (!getcwd(fc->cwd, sizeof(fc->cwd))) {
-        XCloseDisplay(fc->dpy);
+        fc_cleanup(fc);
         return -1;
     }
 
@@ -443,14 +443,20 @@ static int fc_init(FCContext *fc, const char *start_path,
     return 0;
 }
 
+// dir + "/" + name into out; 0 if it fits, -1 if the path is too long
+static int fc_join(char *out, size_t size, const char *dir, const char *name) {
+    int n = snprintf(out, size, "%s/%s", dir, name);
+    return (n < 0 || (size_t)n >= size) ? -1 : 0;
+}
+
 // stat() an entry if that has not been done yet; caches type and size
 static void fc_entry_stat(FCContext *fc, FCEntry *e) {
     if (e->stat_state != 0) return;
 
     char full[4096];
     struct stat st;
-    snprintf(full, sizeof(full), "%s/%s", fc->cwd, e->name);
-    if (stat(full, &st) == 0) {
+    if (fc_join(full, sizeof(full), fc->cwd, e->name) == 0 &&
+        stat(full, &st) == 0) {
         e->stat_state = 1;
         e->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
         e->size = (long long)st.st_size;
@@ -470,7 +476,21 @@ static void fc_free_files(FCContext *fc) {
     fc->file_count = 0;
 }
 
+static void fc_release_files(FCContext *fc) {
+    fc_free_files(fc);
+    free(fc->files);
+    fc->files = NULL;
+    fc->file_cap = 0;
+}
+
 static int fc_add_entry(FCContext *fc, const char *name, int is_dir) {
+    if (fc->file_count == fc->file_cap) {
+        int cap = fc->file_cap ? fc->file_cap * 2 : 256;
+        FCEntry *f = realloc(fc->files, (size_t)cap * sizeof(*f));
+        if (!f) return -1;
+        fc->files = f;
+        fc->file_cap = cap;
+    }
     char *n = fc_strdup(name);
     if (!n) return -1;
     FCEntry *e = &fc->files[fc->file_count++];
@@ -482,14 +502,20 @@ static int fc_add_entry(FCContext *fc, const char *name, int is_dir) {
 }
 
 static void fc_load_files(FCContext *fc, const char *path) {
+    fc_free_files(fc);
+    fc->selected = 0;
+    fc->scroll_offset = 0;
+
+    // In folder mode "." chooses the folder being shown
+    if (fc->mode == FC_MODE_DIR)
+        fc_add_entry(fc, ".", 1);
+    fc_add_entry(fc, "..", 1);  // always there, also if the folder can't be read
+
     DIR *dir = opendir(path);
     if (!dir) return;
 
-    fc_free_files(fc);
-    fc_add_entry(fc, "..", 1);
-
     struct dirent *entry;
-    while ((entry = readdir(dir)) && fc->file_count < MAX_FILES) {
+    while ((entry = readdir(dir))) {
         const char *name = entry->d_name;
         if (name[0] == '.' && (name[1] == '\0' ||
                                (name[1] == '.' && name[2] == '\0')))
@@ -518,9 +544,6 @@ static void fc_load_files(FCContext *fc, const char *path) {
 
     closedir(dir);
     qsort(fc->files, fc->file_count, sizeof(FCEntry), compare_files);
-
-    fc->selected = 0;
-    fc->scroll_offset = 0;
 }
 
 static void fc_draw(FCContext *fc) {
@@ -592,7 +615,9 @@ static void fc_draw(FCContext *fc) {
         FCEntry *e = &fc->files[file_index];
         char info[64] = "";
         fc_entry_stat(fc, e);   // no-op after the first time
-        if (e->stat_state > 0) {
+        if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
+            snprintf(info, sizeof(info), "<choose this folder>");
+        } else if (e->stat_state > 0) {
             if (e->is_dir) {
                 snprintf(info, sizeof(info), "<DIR>");
             } else {
@@ -629,6 +654,32 @@ static void fc_draw(FCContext *fc) {
     XFlush(fc->dpy);
 }
 
+// Enter or click on the selected entry: open a folder, or choose the entry
+static void fc_activate(FCContext *fc) {
+    if (fc->selected < 0 || fc->selected >= fc->file_count) return;
+
+    FCEntry *e = &fc->files[fc->selected];
+    char path[4096];
+
+    if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
+        strcpy(fc->result_path, fc->cwd);   // both are 4096 bytes
+        fc->done = 1;
+        fc->canceled = 0;
+        return;
+    }
+
+    if (fc_join(path, sizeof(path), fc->cwd, e->name) != 0) return;   // too long
+
+    if (fc_entry_is_dir(fc, e)) {
+        if (chdir(path) == 0 && getcwd(fc->cwd, sizeof(fc->cwd)))
+            fc_load_files(fc, fc->cwd);
+    } else if (fc->mode == FC_MODE_FILE) {
+        strcpy(fc->result_path, path);      // fits: same size as path
+        fc->done = 1;
+        fc->canceled = 0;
+    }
+}
+
 static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
     KeySym key = XLookupKeysym(ev, 0);
 
@@ -650,42 +701,7 @@ static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
                 fc->scroll_offset++;
         }
     } else if (key == XK_Return) {
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected].name);
-
-        int is_dir = fc_entry_is_dir(fc, &fc->files[fc->selected]);
-
-        if (fc->mode == FC_MODE_DIR) {
-            if (is_dir) {
-                if (strcmp(fc->files[fc->selected].name, "..") == 0) {
-                    if (chdir(path) == 0) {
-                        if (getcwd(fc->cwd, sizeof(fc->cwd))) {
-                            fc_load_files(fc, fc->cwd);
-                            fc->selected = 0;
-                            fc->scroll_offset = 0;
-                        }
-                    }
-                } else {
-                    strncpy(fc->result_path, path, sizeof(fc->result_path) - 1);
-                    fc->done = 1;
-                    fc->canceled = 0;
-                }
-            }
-        } else {
-            if (is_dir) {
-                if (chdir(path) == 0) {
-                    if (getcwd(fc->cwd, sizeof(fc->cwd))) {
-                        fc_load_files(fc, fc->cwd);
-                        fc->selected = 0;
-                        fc->scroll_offset = 0;
-                    }
-                }
-            } else {
-                strncpy(fc->result_path, path, sizeof(fc->result_path) - 1);
-                fc->done = 1;
-                fc->canceled = 0;
-            }
-        }
+        fc_activate(fc);
     }
 }
 
@@ -710,49 +726,14 @@ static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     if (file_idx < 0 || file_idx >= fc->file_count) return;
 
     fc->selected = file_idx;
-
-    char path[4096];
-    snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected].name);
-
-    int is_dir = fc_entry_is_dir(fc, &fc->files[fc->selected]);
-
-    if (fc->mode == FC_MODE_DIR) {
-        if (is_dir) {
-            if (strcmp(fc->files[fc->selected].name, "..") == 0) {
-                if (chdir(path) == 0) {
-                    if (getcwd(fc->cwd, sizeof(fc->cwd))) {
-                        fc_load_files(fc, fc->cwd);
-                        fc->scroll_offset = 0;
-                        fc->selected = 0;
-                    }
-                }
-            } else {
-                strncpy(fc->result_path, path, sizeof(fc->result_path) - 1);
-                fc->done = 1;
-                fc->canceled = 0;
-            }
-        }
-    } else {
-        if (is_dir) {
-            if (chdir(path) == 0) {
-                if (getcwd(fc->cwd, sizeof(fc->cwd))) {
-                    fc_load_files(fc, fc->cwd);
-                    fc->scroll_offset = 0;
-                    fc->selected = 0;
-                }
-            }
-        } else {
-            strncpy(fc->result_path, path, sizeof(fc->result_path) - 1);
-            fc->done = 1;
-            fc->canceled = 0;
-        }
-    }
+    fc_activate(fc);
 }
 
+// gettimeofday, not clock_gettime: that needs -lrt with older C libraries
 static long long fc_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
 static void fc_apply_size(FCContext *fc, int w, int h) {
@@ -781,6 +762,7 @@ static void fc_run(FCContext *fc) {
         if (XPending(fc->dpy) == 0) {
             if (resize_pending) {
                 long long left = resize_deadline - fc_now_ms();
+                if (left > FC_RESIZE_SETTLE_MS) left = 0;  // clock was set back
                 if (left > 0) {
                     struct pollfd pfd = { xfd, POLLIN, 0 };
                     XFlush(fc->dpy);
@@ -854,17 +836,19 @@ static void fc_run(FCContext *fc) {
 }
 
 static void fc_cleanup(FCContext *fc) {
-    fc_free_files(fc);
-    
+    fc_release_files(fc);
+
+    if (!fc->dpy) return;
     if (fc->back_pixmap) {
 		XFreePixmap(fc->dpy, fc->back_pixmap);
 		fc->back_pixmap = None;
 	}
 
-    xbf_free(fc->txt);
-    XFreeGC(fc->dpy, fc->gc);
-    XDestroyWindow(fc->dpy, fc->win);
+    xbf_free(fc->txt);          // NULL-safe
+    if (fc->gc) XFreeGC(fc->dpy, fc->gc);
+    if (fc->win) XDestroyWindow(fc->dpy, fc->win);
     XCloseDisplay(fc->dpy);
+    fc->dpy = NULL;
 }
 
 // Public API

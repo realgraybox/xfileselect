@@ -60,7 +60,11 @@ or just `make`. `./example_main 2` shows the dialog at double size.
 
 - **Modes**
   - `FC_MODE_FILE`: navigate directories, select a file.
-  - `FC_MODE_DIR`: navigate directories, select a directory.
+  - `FC_MODE_DIR`: navigate directories, select a directory. Enter/click opens a
+    directory; the `.` entry at the top ("<choose this folder>") selects the one shown.
+- **Large directories**: no limit on the number of entries; file sizes are read
+  only for the rows on screen. A resize is redrawn once the size has settled
+  (`FC_RESIZE_SETTLE_MS`, default 80).
 - **Filtering**
   - Comma-separated extensions, e.g. `".mid,.midi,.cmf"`.
   - Directories are always shown.
