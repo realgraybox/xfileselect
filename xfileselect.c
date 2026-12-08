@@ -26,6 +26,8 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <dirent.h>
+#include <poll.h>
+#include <time.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -144,7 +146,22 @@ static int fc_font_scale = FC_FONT_SCALE;
     "[q/Esc]: Cancel [Arrows]: Scroll [Enter]: Select [Click]: Move/Select"
 #endif
 
+// Redraw after a resize only once the size has not changed for this long
+#ifndef FC_RESIZE_SETTLE_MS
+#define FC_RESIZE_SETTLE_MS     80
+#endif
+
 #define MAX_FILES 1024
+
+// One directory entry. Type and size are filled in from readdir()'s d_type
+// where possible, otherwise by stat() the first time they are needed, and
+// then kept, so drawing and scrolling never touch the disk again.
+typedef struct {
+    char *name;
+    signed char is_dir;     // 1 / 0, -1 = not known yet
+    signed char stat_state; // 0 = not stat'ed yet, 1 = ok, -1 = stat failed
+    long long size;
+} FCEntry;
 
 typedef struct {
     Display *dpy;
@@ -160,7 +177,7 @@ typedef struct {
     int unit;               // text line height without spacing (13 = base size)
 
     char cwd[4096];
-    char *files[MAX_FILES];
+    FCEntry files[MAX_FILES];
     int file_count;
     int selected;
     int scroll_offset;
@@ -175,6 +192,7 @@ typedef struct {
     unsigned long list_sel_fg;
     unsigned long status_bg;
     unsigned long status_fg;
+    unsigned long sep_color;
 
     // configuration
     char title[256];
@@ -193,7 +211,7 @@ static unsigned long fc_alloc_color(Display *dpy, int screen,
                                     const char *spec,
                                     unsigned long fallback);
 static int compare_files(const void *a, const void *b);
-static int matches_filter(FCContext *fc, const char *name, struct stat *st);
+static int matches_filter(FCContext *fc, const char *name, int is_dir);
 static int fc_init(FCContext *fc, const char *start_path,
                    const char *title, const char *header_text,
                    const char *filter_ext, FCMode mode, const char *help_text);
@@ -224,9 +242,11 @@ static unsigned long fc_alloc_color(Display *dpy, int screen,
 }
 
 static int compare_files(const void *a, const void *b) {
-    const char *fa = *(const char **)a;
-    const char *fb = *(const char **)b;
-    return strcoll(fa, fb);
+    const FCEntry *ea = a, *eb = b;
+    // ".." always first
+    if (strcmp(ea->name, "..") == 0) return -1;
+    if (strcmp(eb->name, "..") == 0) return 1;
+    return strcoll(ea->name, eb->name);
 }
 
 static void fc_set_window_icon(Display *dpy, Window win) {
@@ -250,9 +270,9 @@ static void fc_set_window_icon(Display *dpy, Window win) {
     XFlush(dpy); 
 }
 
-static int matches_filter(FCContext *fc, const char *name, struct stat *st) {
+static int matches_filter(FCContext *fc, const char *name, int is_dir) {
     if (fc->filter_list[0] == '\0') return 1;
-    if (S_ISDIR(st->st_mode)) return 1;
+    if (is_dir) return 1;
 
     const char *ext = strrchr(name, '.');
     if (!ext) return 0;
@@ -358,7 +378,11 @@ static int fc_init(FCContext *fc, const char *start_path,
 	fc->status_fg     = fc_alloc_color(fc->dpy, screen,
                              FC_STATUS_FG_COLOR,
                              BlackPixel(fc->dpy, screen));
-                             
+
+    fc->sep_color     = fc_alloc_color(fc->dpy, screen,
+                             FC_SEPARATOR_COLOR,
+                             WhitePixel(fc->dpy, screen));
+
     XSetWindowBackground(fc->dpy, fc->win, fc->list_bg);
                              
     XMapWindow(fc->dpy, fc->win);
@@ -419,46 +443,81 @@ static int fc_init(FCContext *fc, const char *start_path,
     return 0;
 }
 
+// stat() an entry if that has not been done yet; caches type and size
+static void fc_entry_stat(FCContext *fc, FCEntry *e) {
+    if (e->stat_state != 0) return;
+
+    char full[4096];
+    struct stat st;
+    snprintf(full, sizeof(full), "%s/%s", fc->cwd, e->name);
+    if (stat(full, &st) == 0) {
+        e->stat_state = 1;
+        e->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        e->size = (long long)st.st_size;
+    } else {
+        e->stat_state = -1;
+        if (e->is_dir < 0) e->is_dir = 0;
+    }
+}
+
+static int fc_entry_is_dir(FCContext *fc, FCEntry *e) {
+    if (e->is_dir < 0) fc_entry_stat(fc, e);
+    return e->is_dir > 0;
+}
+
+static void fc_free_files(FCContext *fc) {
+    for (int i = 0; i < fc->file_count; i++) free(fc->files[i].name);
+    fc->file_count = 0;
+}
+
+static int fc_add_entry(FCContext *fc, const char *name, int is_dir) {
+    char *n = fc_strdup(name);
+    if (!n) return -1;
+    FCEntry *e = &fc->files[fc->file_count++];
+    e->name = n;
+    e->is_dir = (signed char)is_dir;
+    e->stat_state = 0;
+    e->size = 0;
+    return 0;
+}
+
 static void fc_load_files(FCContext *fc, const char *path) {
     DIR *dir = opendir(path);
     if (!dir) return;
 
-    for (int i = 0; i < fc->file_count; i++) free(fc->files[i]);
-    fc->file_count = 0;
-
-    fc->files[fc->file_count++] = fc_strdup("..");
+    fc_free_files(fc);
+    fc_add_entry(fc, "..", 1);
 
     struct dirent *entry;
     while ((entry = readdir(dir)) && fc->file_count < MAX_FILES) {
-        if (strcmp(entry->d_name, ".") == 0) continue;
-        if (strcmp(entry->d_name, "..") == 0) continue;
+        const char *name = entry->d_name;
+        if (name[0] == '.' && (name[1] == '\0' ||
+                               (name[1] == '.' && name[2] == '\0')))
+            continue;
 
-        char full[4096];
-        snprintf(full, sizeof(full), "%s/%s", path, entry->d_name);
+        // The type usually comes with readdir() itself (d_type), which costs
+        // no disk access; only symlinks and file systems that do not fill
+        // it in need a stat() to tell directories from files.
+        int is_dir = -1;
+#ifdef _DIRENT_HAVE_D_TYPE
+        if (entry->d_type == DT_DIR) is_dir = 1;
+        else if (entry->d_type != DT_UNKNOWN && entry->d_type != DT_LNK) is_dir = 0;
+#endif
+        if (fc_add_entry(fc, name, is_dir) != 0) break;
 
-        struct stat st;
-        if (stat(full, &st) == 0) {
-            if (!matches_filter(fc, entry->d_name, &st)) {
-                continue;
+        // Only a filter needs the type now; without one, nothing is stat'ed
+        // here at all - sizes are looked up for the rows that get drawn.
+        if (fc->filter_list[0] != '\0') {
+            FCEntry *e = &fc->files[fc->file_count - 1];
+            if (!matches_filter(fc, e->name, fc_entry_is_dir(fc, e))) {
+                free(e->name);
+                fc->file_count--;
             }
         }
-
-        fc->files[fc->file_count++] = fc_strdup(entry->d_name);
     }
 
     closedir(dir);
-    qsort(fc->files, fc->file_count, sizeof(char *), compare_files);
-
-    for (int i = 0; i < fc->file_count; i++) {
-        if (strcmp(fc->files[i], "..") == 0) {
-            char *tmp = fc->files[i];
-            for (int j = i; j > 0; j--) {
-                fc->files[j] = fc->files[j - 1];
-            }
-            fc->files[0] = tmp;
-            break;
-        }
-    }
+    qsort(fc->files, fc->file_count, sizeof(FCEntry), compare_files);
 
     fc->selected = 0;
     fc->scroll_offset = 0;
@@ -495,11 +554,7 @@ static void fc_draw(FCContext *fc) {
             fc->selected = fc->file_count - 1;
     }
     
-    int screen = DefaultScreen(fc->dpy);
-                                          
-    unsigned long sep_color = fc_alloc_color(fc->dpy, screen ,
-                             FC_SEPARATOR_COLOR,
-                             WhitePixel(fc->dpy, screen));                                       
+    unsigned long sep_color = fc->sep_color;
 
     // Draw header (if any)
     if (header_height > 0) {
@@ -534,23 +589,21 @@ static void fc_draw(FCContext *fc) {
             fg = fc->list_fg;
         }
 
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[file_index]);
-
-        struct stat st;
+        FCEntry *e = &fc->files[file_index];
         char info[64] = "";
-        if (stat(path, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
+        fc_entry_stat(fc, e);   // no-op after the first time
+        if (e->stat_state > 0) {
+            if (e->is_dir) {
                 snprintf(info, sizeof(info), "<DIR>");
             } else {
-                snprintf(info, sizeof(info), "%ld bytes", (long)st.st_size);
+                snprintf(info, sizeof(info), "%lld bytes", e->size);
             }
         } else {
             snprintf(info, sizeof(info), "?");
         }
 
         // A long name is shortened in the middle, so its extension stays visible
-        xbf_draw_fit(fc->txt, d, FCU(fc, FC_FILE_TEXT_X), y, fg, fc->files[file_index],
+        xbf_draw_fit(fc->txt, d, FCU(fc, FC_FILE_TEXT_X), y, fg, e->name,
                      FCU(fc, FC_INFO_TEXT_X - FC_FILE_TEXT_X) - xbf_char_width(fc->txt),
                      XBF_CUT_MIDDLE);
         xbf_draw_fit(fc->txt, d, FCU(fc, FC_INFO_TEXT_X), y, fg, info,
@@ -598,14 +651,13 @@ static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
         }
     } else if (key == XK_Return) {
         char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected]);
+        snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected].name);
 
-        struct stat st;
-        int is_dir = (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        int is_dir = fc_entry_is_dir(fc, &fc->files[fc->selected]);
 
         if (fc->mode == FC_MODE_DIR) {
             if (is_dir) {
-                if (strcmp(fc->files[fc->selected], "..") == 0) {
+                if (strcmp(fc->files[fc->selected].name, "..") == 0) {
                     if (chdir(path) == 0) {
                         if (getcwd(fc->cwd, sizeof(fc->cwd))) {
                             fc_load_files(fc, fc->cwd);
@@ -660,14 +712,13 @@ static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     fc->selected = file_idx;
 
     char path[4096];
-    snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected]);
+    snprintf(path, sizeof(path), "%s/%s", fc->cwd, fc->files[fc->selected].name);
 
-    struct stat st;
-    int is_dir = (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    int is_dir = fc_entry_is_dir(fc, &fc->files[fc->selected]);
 
     if (fc->mode == FC_MODE_DIR) {
         if (is_dir) {
-            if (strcmp(fc->files[fc->selected], "..") == 0) {
+            if (strcmp(fc->files[fc->selected].name, "..") == 0) {
                 if (chdir(path) == 0) {
                     if (getcwd(fc->cwd, sizeof(fc->cwd))) {
                         fc_load_files(fc, fc->cwd);
@@ -698,79 +749,112 @@ static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     }
 }
 
+static long long fc_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void fc_apply_size(FCContext *fc, int w, int h) {
+    if (w == fc->width && h == fc->height && fc->back_pixmap) return;
+    fc->width  = w;
+    fc->height = h;
+    if (fc->back_pixmap)
+        XFreePixmap(fc->dpy, fc->back_pixmap);
+    fc->back_pixmap = XCreatePixmap(fc->dpy, fc->win, fc->width, fc->height,
+                                    DefaultDepth(fc->dpy, DefaultScreen(fc->dpy)));
+}
+
+// Events are handled in batches: everything already queued is processed first
+// and the window is drawn once afterwards. While the window is being resized,
+// the old picture is kept (exposed parts are just copied from the back buffer)
+// and the real redraw happens when no new size has arrived for
+// FC_RESIZE_SETTLE_MS.
 static void fc_run(FCContext *fc) {
-    fc_draw(fc);
-	
+    int need_draw = 1;
+    int resize_pending = 0, new_w = fc->width, new_h = fc->height;
+    long long resize_deadline = 0;
+    int xfd = ConnectionNumber(fc->dpy);
+
     XEvent ev;
     while (!fc->done) {
+        if (XPending(fc->dpy) == 0) {
+            if (resize_pending) {
+                long long left = resize_deadline - fc_now_ms();
+                if (left > 0) {
+                    struct pollfd pfd = { xfd, POLLIN, 0 };
+                    XFlush(fc->dpy);
+                    // wake on the next event (e.g. a newer size) or when
+                    // the size has settled; either way, look again
+                    poll(&pfd, 1, (int)left);
+                    continue;
+                }
+                fc_apply_size(fc, new_w, new_h);
+                resize_pending = 0;
+                need_draw = 1;
+            }
+            if (need_draw) {
+                fc_draw(fc);
+                need_draw = 0;
+            }
+        }
+
         XNextEvent(fc->dpy, &ev);
-        
-        // Allows the game to be closed using the window's "X" button with the mouse.
-		if (ev.type == ClientMessage) {
-			if ((Atom)ev.xclient.data.l[0] == fc->wm_delete_window) {
-				fc->done = 1;
-				fc->canceled = 1;
-			}
-		}
-        if (ev.type == Expose) {
-            fc_draw(fc);
-        } else if (ev.type == KeyPress) {
+
+        switch (ev.type) {
+        case ClientMessage:
+            // the window's close button
+            if ((Atom)ev.xclient.data.l[0] == fc->wm_delete_window) {
+                fc->done = 1;
+                fc->canceled = 1;
+            }
+            break;
+        case Expose:
+            // one redraw for the whole series of Expose events
+            if (ev.xexpose.count != 0) break;
+            if (resize_pending) {
+                // cheap: show the last picture until the size has settled
+                XCopyArea(fc->dpy, fc->back_pixmap, fc->win, fc->gc,
+                          0, 0, fc->width, fc->height, 0, 0);
+            } else {
+                need_draw = 1;
+            }
+            break;
+        case KeyPress:
             fc_handle_key(fc, &ev.xkey);
-            fc_draw(fc);
-        } else if (ev.type == ButtonPress) {
+            need_draw = 1;
+            break;
+        case ButtonPress:
             if (ev.xbutton.button == Button1) {
                 fc_handle_click(fc, &ev.xbutton);
-                fc_draw(fc);
             } else if (ev.xbutton.button == Button4) {
                 if (fc->scroll_offset > 0) fc->scroll_offset--;
-                fc_draw(fc);
             } else if (ev.xbutton.button == Button5) {
-                int line_height = fc->line_height;
-                int header_height = (fc->header_text[0] != '\0')
-                                  ? (line_height + FCU(fc, FC_HEADER_PADDING_Y))
-                                  : 0;
-                int status_line_height = line_height + FCU(fc, FC_STATUS_PADDING_Y);
-                int usable_height = fc->height - status_line_height - header_height;
-                int rows = usable_height / line_height;
-
-                if (fc->scroll_offset < fc->file_count - rows)
+                if (fc->scroll_offset < fc->file_count - fc->visible_lines)
                     fc->scroll_offset++;
-                fc_draw(fc);
             }
-        } else if (ev.type == ConfigureNotify) {
-            fc->width  = ev.xconfigure.width;
-            fc->height = ev.xconfigure.height;
-            
-            if (fc->back_pixmap) {
-				XFreePixmap(fc->dpy, fc->back_pixmap);
-			}
-			fc->back_pixmap = XCreatePixmap(fc->dpy, fc->win,
-											fc->width, fc->height,
-											DefaultDepth(fc->dpy, DefaultScreen(fc->dpy)));
-            
-            fc_draw(fc);
-
-            int line_height = fc->line_height;
-            int header_height = (fc->header_text[0] != '\0')
-                              ? (line_height + FCU(fc, FC_HEADER_PADDING_Y))
-                              : 0;
-            int status_line_height = line_height + FCU(fc, FC_STATUS_PADDING_Y);
-            int usable_height = fc->height - status_line_height - header_height;
-            int rows = usable_height / line_height;
-
-            if (fc->scroll_offset > fc->file_count - rows)
-                fc->scroll_offset = fc->file_count - rows;
-            if (fc->scroll_offset < 0)
-                fc->scroll_offset = 0;
+            need_draw = 1;
+            break;
+        case ConfigureNotify:
+            // also sent when the window is only moved: ignore that
+            if (ev.xconfigure.width == new_w &&
+                ev.xconfigure.height == new_h)
+                break;
+            new_w = ev.xconfigure.width;
+            new_h = ev.xconfigure.height;
+            if (new_w == fc->width && new_h == fc->height) {
+                resize_pending = 0;     // back to the size already drawn
+            } else {
+                resize_pending = 1;
+                resize_deadline = fc_now_ms() + FC_RESIZE_SETTLE_MS;
+            }
+            break;
         }
     }
 }
 
 static void fc_cleanup(FCContext *fc) {
-    for (int i = 0; i < fc->file_count; i++) {
-        free(fc->files[i]);
-    }
-    fc->file_count = 0;
+    fc_free_files(fc);
     
     if (fc->back_pixmap) {
 		XFreePixmap(fc->dpy, fc->back_pixmap);
