@@ -9,7 +9,6 @@ ifeq ($(findstring x86_64,$(TARGET_MACHINE)),x86_64)
 else ifneq ($(findstring i386,$(TARGET_MACHINE)),)
     ELF_ARCH   = i386
     STATIC = -static
-    CFLAGS += -DCLOCK_MONOTONIC=CLOCK_REALTIME
     CFLAGS += -fno-builtin-pow -fno-builtin-exp
 else ifneq ($(findstring i686,$(TARGET_MACHINE)),)
     ELF_FORMAT = elf32-i386
