@@ -482,8 +482,13 @@ static int fc_join(char *out, size_t size, const char *dir, const char *name) {
 #define FC_DT_LNK       10
 
 #if defined(__linux__) && defined(SYS_getdents64)
-#ifndef O_DIRECTORY
-#define O_DIRECTORY 0
+#define FC_GETDENTS64 1
+// O_DIRECTORY is only a safety net here (getdents64 fails on anything but a
+// folder); uClibc and old glibc define it only with _GNU_SOURCE.
+#ifdef O_DIRECTORY
+#define FC_O_DIRECTORY O_DIRECTORY
+#else
+#define FC_O_DIRECTORY 0
 #endif
 typedef struct {
     int fd, pos, len;
@@ -491,7 +496,7 @@ typedef struct {
 } FCDir;
 
 static FCDir *fc_dir_open(const char *path) {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | FC_O_DIRECTORY | O_NONBLOCK);
     if (fd < 0) return NULL;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     FCDir *d = malloc(sizeof(*d));
@@ -547,26 +552,48 @@ static const char *fc_dir_next(FCDir *d, int *type) {
 static void fc_dir_close(FCDir *d) { closedir(d); }
 #endif
 
+// Is the open fd a folder? 1 yes, 0 no, -1 can't tell
+static int fc_fd_is_dir(int fd) {
+#ifdef FC_GETDENTS64
+    // Listing works only on a folder; anything else gives ENOTDIR. Needs no
+    // O_DIRECTORY, which the C library may not define (see above).
+    union { char buf[1024]; long long align; } u;
+    if (syscall(SYS_getdents64, fd, u.buf, sizeof(u.buf)) >= 0) return 1;
+    return errno == ENOTDIR ? 0 : -1;
+#else
+    (void)fd;
+    return -1;
+#endif
+}
+
 // stat(), but an EOVERFLOW (inode number or size too big for a 32-bit
 // struct stat) still tells folder from file, and the size where it fits
 static int fc_stat(const char *path, struct stat *st) {
-    int fd;
+    int fd, is_dir;
     off_t end;
 
     if (stat(path, st) == 0) return 0;
     if (errno != EOVERFLOW) return -1;
 
     memset(st, 0, sizeof(*st));
-    if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK)) >= 0) {
-        close(fd);
-        st->st_mode = S_IFDIR | 0755;
-        return 0;
-    }
     if ((fd = open(path, O_RDONLY | O_NONBLOCK)) < 0) return -1;
-    end = lseek(fd, 0, SEEK_END);
+    is_dir = fc_fd_is_dir(fd);
+#ifdef O_DIRECTORY
+    if (is_dir < 0) {   // other systems: try again as a folder
+        int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK);
+        is_dir = dfd >= 0;
+        if (dfd >= 0) close(dfd);
+    }
+#endif
+    if (is_dir < 0) { close(fd); return -1; }
+    if (is_dir) {
+        st->st_mode = S_IFDIR | 0755;
+    } else {
+        end = lseek(fd, 0, SEEK_END);
+        st->st_mode = S_IFREG | 0644;
+        st->st_size = end > 0 ? end : 0;
+    }
     close(fd);
-    st->st_mode = S_IFREG | 0644;
-    st->st_size = end > 0 ? end : 0;
     return 0;
 }
 
