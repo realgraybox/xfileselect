@@ -1,4 +1,5 @@
-<img width="512" height="336" alt="xfileselect" src="https://github.com/user-attachments/assets/c3eb81ad-0348-4e0a-8eb4-d4169ac4b6cf" />
+<img width="456" height="325" alt="xfileselect" src="https://github.com/user-attachments/assets/e6c8d079-fdbf-4db8-932e-6bd0a51279d7" />
+
 
 # xfileselect
 
