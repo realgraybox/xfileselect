@@ -113,7 +113,7 @@ static int fc_font_scale = FC_FONT_SCALE;
 #endif
 
 #ifndef FC_LIST_FG_COLOR
-#define FC_LIST_FG_COLOR        "#666666"
+#define FC_LIST_FG_COLOR        "#aaaaaa"
 #endif
 
 #ifndef FC_LIST_SEL_BG_COLOR
@@ -158,7 +158,7 @@ static int fc_font_scale = FC_FONT_SCALE;
 
 #ifndef FC_DEFAULT_HELP_TEXT
 #define FC_DEFAULT_HELP_TEXT \
-    "[q/Esc]: Cancel [Arrows]: Scroll [Enter]: Select [Click]: Move/Select"
+    "[Esc]: Cancel [Enter]: Open [Backspace]: Up [Ctrl+H]: Hidden"
 #endif
 
 // Redraw after a resize only once the size has not changed for this long
@@ -166,15 +166,18 @@ static int fc_font_scale = FC_FONT_SCALE;
 #define FC_RESIZE_SETTLE_MS     80
 #endif
 
-// A click within this time of the one that opened a folder is the second half
-// of a double click: ignored, or it would hit an entry in the new listing.
-// 0 = off
+// Two clicks on the same entry within this time open it; one click selects
 #ifndef FC_DOUBLE_CLICK_MS
-#define FC_DOUBLE_CLICK_MS      250
+#define FC_DOUBLE_CLICK_MS      400
 #endif
 
-// One directory entry. Type and size are filled in from the listing's type
-// where possible, otherwise by stat() the first time they are needed, and
+// Letters typed within this time of each other make one name to jump to
+#ifndef FC_TYPE_MS
+#define FC_TYPE_MS              1000
+#endif
+
+// One directory entry. The type comes from the listing where possible,
+// otherwise from stat(); the size from stat() the first time it is drawn, and
 // then kept, so drawing and scrolling never touch the disk again.
 typedef struct {
     char *name;
@@ -222,9 +225,17 @@ typedef struct {
     FCMode mode;
     char help_text[256];
 
-    char message[256];          // error shown instead of help_text, "" = none
-    int clicked;                // click_time is set
-    Time click_time;            // last click on an entry (server time)
+    char message[256];          // shown instead of help_text, "" = none
+    int show_hidden;            // list names that start with "."
+    int skipped_hidden;         // number of those left out
+    int skipped_files;          // files left out by the filter or folder mode
+
+    int clicked;                // click_time and click_index are set
+    int click_index;            // the entry last clicked
+    Time click_time;            // and when (server time)
+
+    char typed[64];             // letters typed to jump to a name (UTF-8)
+    Time typed_time;
 
     // result
     char result_path[4096];
@@ -271,9 +282,9 @@ static unsigned long fc_alloc_color(Display *dpy, int screen,
 
 static int compare_files(const void *a, const void *b) {
     const FCEntry *ea = a, *eb = b;
-    // "." (folder mode only) first, then "..", then the rest by name
-    int ra = strcmp(ea->name, ".") == 0 ? 0 : strcmp(ea->name, "..") == 0 ? 1 : 2;
-    int rb = strcmp(eb->name, ".") == 0 ? 0 : strcmp(eb->name, "..") == 0 ? 1 : 2;
+    // "." (folder mode only) first, then "..", then folders, then files
+    int ra = strcmp(ea->name, ".") == 0 ? 0 : strcmp(ea->name, "..") == 0 ? 1 : ea->is_dir > 0 ? 2 : 3;
+    int rb = strcmp(eb->name, ".") == 0 ? 0 : strcmp(eb->name, "..") == 0 ? 1 : eb->is_dir > 0 ? 2 : 3;
     if (ra != rb) return ra - rb;
     int c = strcoll(ea->name, eb->name);
     return c ? c : strcmp(ea->name, eb->name);  // only equal names compare equal
@@ -473,6 +484,19 @@ static int fc_init(FCContext *fc, const char *start_path,
     return 0;
 }
 
+// Select the entry with this name, in the middle of the window if it was not
+// in view; the first entry if there is none
+static void fc_select_name(FCContext *fc, const char *name) {
+    fc->selected = 0;
+    for (int i = 0; i < fc->file_count; i++) {
+        if (strcmp(fc->files[i].name, name) != 0) continue;
+        fc->selected = i;
+        if (i < fc->scroll_offset || i >= fc->scroll_offset + fc->visible_lines)
+            fc->scroll_offset = i - fc->visible_lines / 2;  // fc_draw limits it
+        break;
+    }
+}
+
 // Show an error in the status line until the next key or click
 static void fc_say_error(FCContext *fc, int err, const char *what) {
     snprintf(fc->message, sizeof(fc->message), "%s: %.150s", strerror(err), what);
@@ -506,17 +530,21 @@ static int fc_enter(FCContext *fc, const char *path) {
 
 // To the parent folder. It is taken from the path, not from "..", so this
 // also works when the current folder has been deleted or unmounted; a parent
-// that is gone (or closed to us) as well is skipped.
+// that is gone (or closed to us) as well is skipped. The folder that was left
+// is selected.
 static void fc_go_up(FCContext *fc) {
     char path[sizeof(fc->cwd)];
+    char left[sizeof(fc->cwd)];
     strcpy(path, fc->cwd);
 
     do {
         char *slash = strrchr(path, '/');
+        strcpy(left, slash ? slash + 1 : "");
         if (!slash || slash == path) strcpy(path, "/");
         else *slash = '\0';
         if (fc_enter(fc, path) == 0) {
             fc_load_files(fc, fc->cwd);
+            fc_select_name(fc, left);
             return;
         }
     } while (path[1] != '\0');
@@ -720,6 +748,10 @@ static void fc_load_files(FCContext *fc, const char *path) {
     fc_free_files(fc);
     fc->selected = 0;
     fc->scroll_offset = 0;
+    fc->skipped_hidden = 0;
+    fc->skipped_files = 0;
+    fc->clicked = 0;            // the next click is a first one again
+    fc->typed[0] = '\0';
 
     // In folder mode "." chooses the folder being shown
     if (fc->mode == FC_MODE_DIR)
@@ -740,6 +772,10 @@ static void fc_load_files(FCContext *fc, const char *path) {
         if (name[0] == '.' && (name[1] == '\0' ||
                                (name[1] == '.' && name[2] == '\0')))
             continue;
+        if (name[0] == '.' && !fc->show_hidden) {
+            fc->skipped_hidden++;
+            continue;
+        }
 
         // The type usually comes with the folder listing itself, which costs
         // no disk access; only symlinks and file systems that do not fill
@@ -749,14 +785,14 @@ static void fc_load_files(FCContext *fc, const char *path) {
         else if (type != FC_DT_UNKNOWN && type != FC_DT_LNK) is_dir = 0;
         if (fc_add_entry(fc, name, is_dir) != 0) { err = ENOMEM; break; }
 
-        // Only a filter needs the type now; without one, nothing is stat'ed
-        // here at all - sizes are looked up for the rows that get drawn.
-        if (fc->filter_list[0] != '\0') {
-            FCEntry *e = &fc->files[fc->file_count - 1];
-            if (!matches_filter(fc, e->name, fc_entry_is_dir(fc, e))) {
-                free(e->name);
-                fc->file_count--;
-            }
+        // Folders are listed first, so the type is needed now; sizes are
+        // looked up later, for the rows that get drawn.
+        FCEntry *e = &fc->files[fc->file_count - 1];
+        if (!fc_entry_is_dir(fc, e) &&
+            (fc->mode == FC_MODE_DIR || !matches_filter(fc, e->name, 0))) {
+            free(e->name);
+            fc->file_count--;
+            fc->skipped_files++;
         }
     }
 
@@ -776,6 +812,47 @@ static void fc_load_files(FCContext *fc, const char *path) {
     fc->file_count = kept;
 }
 
+// Heights of the part above the list (header text, if any, and the current
+// path) and of the status line; returns the number of rows between them
+static int fc_layout(FCContext *fc, int *top, int *status) {
+    int lines = fc->header_text[0] != '\0' ? 2 : 1;
+    *top = lines * fc->line_height + FCU(fc, FC_HEADER_PADDING_Y);
+    *status = fc->line_height + FCU(fc, FC_STATUS_PADDING_Y);
+    return (fc->height - *top - *status) / fc->line_height;
+}
+
+// "512 bytes", "1.5 KB" ... (1 KB = 1024 bytes). No floating point: small C
+// libraries can be built without printf support for it.
+static void fc_format_size(char *out, size_t n, long long size) {
+    static const char *const unit[] = { "KB", "MB", "GB", "TB", "PB", "EB" };
+    int u = -1, rest = 0;
+
+    if (size < 1024) {
+        snprintf(out, n, "%d byte%s", (int)size, size == 1 ? "" : "s");
+        return;
+    }
+    while (size >= 1024) {
+        rest = (int)(size % 1024);
+        size /= 1024;
+        u++;
+    }
+    rest = (rest * 10 + 512) / 1024;        // tenths, rounded
+    if (rest == 10) { rest = 0; size++; }
+    if (size == 1024 && u < 5) { size = 1; u++; }
+    snprintf(out, n, "%d.%d %s", (int)size, rest, unit[u]);
+}
+
+// What the listing leaves out, so a folder does not look emptier than it is
+static void fc_format_skipped(FCContext *fc, char *out, size_t n) {
+    char files[48] = "", hidden[32] = "";
+    if (fc->skipped_files > 0)
+        snprintf(files, sizeof(files), "%d file%s not shown", fc->skipped_files,
+                 fc->skipped_files == 1 ? "" : "s");
+    if (fc->skipped_hidden > 0)
+        snprintf(hidden, sizeof(hidden), "%d hidden", fc->skipped_hidden);
+    snprintf(out, n, "%s%s%s", files, files[0] && hidden[0] ? ", " : "", hidden);
+}
+
 static void fc_draw(FCContext *fc) {
     //XClearWindow(fc->dpy, fc->win);
     Drawable d = fc->back_pixmap;
@@ -786,14 +863,8 @@ static void fc_draw(FCContext *fc) {
     
 
     int line_height = fc->line_height;
-    int header_height = (fc->header_text[0] != '\0')
-                      ? (line_height + FCU(fc, FC_HEADER_PADDING_Y))
-                      : 0;
-    int status_line_height = line_height + FCU(fc, FC_STATUS_PADDING_Y);
-
-    int usable_height = fc->height - status_line_height - header_height;
-
-    fc->visible_lines = usable_height / line_height;
+    int header_height, status_line_height;
+    fc->visible_lines = fc_layout(fc, &header_height, &status_line_height);
 
     if (fc->file_count <= 0) {
         fc->scroll_offset = 0;
@@ -816,19 +887,33 @@ static void fc_draw(FCContext *fc) {
     
     unsigned long sep_color = fc->sep_color;
 
-    // Draw header (if any)
-    if (header_height > 0) {
-        XSetForeground(fc->dpy, fc->gc, fc->header_bg);
-        XFillRectangle(fc->dpy, d, fc->gc,
-                       0, 0, fc->width, header_height);
-        xbf_draw_fit(fc->txt, d, FCU(fc, 10), line_height + FCU(fc, 2), fc->header_fg,
+    // Header text (if any), and below it the current folder
+    XSetForeground(fc->dpy, fc->gc, fc->header_bg);
+    XFillRectangle(fc->dpy, d, fc->gc, 0, 0, fc->width, header_height);
+    int text_y = line_height + FCU(fc, 2);
+    if (fc->header_text[0] != '\0') {
+        xbf_draw_fit(fc->txt, d, FCU(fc, 10), text_y, fc->header_fg,
                      fc->header_text, fc->width - FCU(fc, 20), XBF_CUT_END);
-
-        // Separator between header and file area
-        XSetForeground(fc->dpy, fc->gc, sep_color);
-        XFillRectangle(fc->dpy, d, fc->gc,
-                       0, header_height - 1, fc->width, 1);           
+        text_y += line_height;
     }
+
+    // At the right: how much is left out. The path gets the rest, but at
+    // least half of the width.
+    char skipped[96];
+    fc_format_skipped(fc, skipped, sizeof(skipped));
+    int path_width = fc->width - FCU(fc, 20);
+    if (skipped[0] != '\0') {
+        int w = xbf_fit_width(fc->txt, skipped, path_width / 2);
+        xbf_draw_fit(fc->txt, d, fc->width - FCU(fc, 10) - w, text_y,
+                     fc->list_fg, skipped, path_width / 2, XBF_CUT_END);
+        path_width -= w + 2 * xbf_char_width(fc->txt);
+    }
+    xbf_draw_fit(fc->txt, d, FCU(fc, 10), text_y, fc->header_fg,
+                 fc->cwd, path_width, XBF_CUT_MIDDLE);
+
+    // Separator between header and file area
+    XSetForeground(fc->dpy, fc->gc, sep_color);
+    XFillRectangle(fc->dpy, d, fc->gc, 0, header_height - 1, fc->width, 1);
 
     int list_y_start = header_height;
 
@@ -851,14 +936,15 @@ static void fc_draw(FCContext *fc) {
 
         FCEntry *e = &fc->files[file_index];
         char info[64] = "";
+        const char *label = e->name;
         fc_entry_stat(fc, e);   // no-op after the first time
         if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
-            snprintf(info, sizeof(info), "<choose this folder>");
+            label = "[Choose this folder]";
         } else if (e->stat_state > 0) {
             if (e->is_dir) {
                 snprintf(info, sizeof(info), "<DIR>");
             } else if (e->size >= 0) {
-                snprintf(info, sizeof(info), "%lld bytes", e->size);
+                fc_format_size(info, sizeof(info), e->size);
             } else {
                 snprintf(info, sizeof(info), "?");
             }
@@ -867,11 +953,27 @@ static void fc_draw(FCContext *fc) {
         }
 
         // A long name is shortened in the middle, so its extension stays visible
-        xbf_draw_fit(fc->txt, d, FCU(fc, FC_FILE_TEXT_X), y, fg, e->name,
+        xbf_draw_fit(fc->txt, d, FCU(fc, FC_FILE_TEXT_X), y, fg, label,
                      FCU(fc, FC_INFO_TEXT_X - FC_FILE_TEXT_X) - xbf_char_width(fc->txt),
                      XBF_CUT_MIDDLE);
         xbf_draw_fit(fc->txt, d, FCU(fc, FC_INFO_TEXT_X), y, fg, info,
-                     fc->width - FCU(fc, FC_INFO_TEXT_X + 4), XBF_CUT_END);
+                     fc->width - FCU(fc, FC_INFO_TEXT_X + 10), XBF_CUT_END);
+    }
+
+    // Scroll bar (only shows the position), if there is more than fits
+    if (fc->visible_lines > 0 && fc->file_count > fc->visible_lines) {
+        int w = FCU(fc, 4), track = fc->visible_lines * line_height;
+        int bar = (int)((long long)track * fc->visible_lines / fc->file_count);
+        if (bar < FCU(fc, 10)) bar = FCU(fc, 10);
+        if (bar > track) bar = track;
+        int bar_y = (int)((long long)(track - bar) * fc->scroll_offset /
+                          (fc->file_count - fc->visible_lines));
+        XSetForeground(fc->dpy, fc->gc, fc->list_bg);
+        XFillRectangle(fc->dpy, d, fc->gc, fc->width - w - 2, list_y_start,
+                       w + 2, track + FCU(fc, 2));
+        XSetForeground(fc->dpy, fc->gc, fc->list_fg);
+        XFillRectangle(fc->dpy, d, fc->gc, fc->width - w,
+                       list_y_start + FCU(fc, 2) + bar_y, w, bar);
     }
     
     // Separator between file area and status
@@ -893,7 +995,7 @@ static void fc_draw(FCContext *fc) {
     XFlush(fc->dpy);
 }
 
-// Enter or click on the selected entry: open a folder, or choose the entry
+// Enter or double click on the selected entry: open a folder, or choose the entry
 static void fc_activate(FCContext *fc) {
     if (fc->selected < 0 || fc->selected >= fc->file_count) return;
 
@@ -958,36 +1060,134 @@ static void fc_scroll(FCContext *fc, int delta) {
         fc->selected = offset + fc->visible_lines - 1;
 }
 
-static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
-    KeySym key = XLookupKeysym(ev, 0);
+// Does name start with typed, ignoring case? For ASCII and the Latin-1 letters
+// (two bytes in UTF-8, 0xC3 first), whatever the locale.
+static int fc_starts_with(const char *name, const char *typed) {
+    unsigned char prev = 0;
+    for (; *typed; name++, typed++) {
+        unsigned char a = (unsigned char)*name, b = (unsigned char)*typed;
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (prev == 0xC3) {
+            if (a >= 0x80 && a <= 0x9E && a != 0x97) a += 32;
+            if (b >= 0x80 && b <= 0x9E && b != 0x97) b += 32;
+        }
+        if (a != b) return 0;
+        prev = b;
+    }
+    return 1;
+}
 
+// Select the first name that starts with typed, searching from entry `from`
+// and round to the top; 0 if there is none
+static int fc_jump(FCContext *fc, const char *typed, int from) {
+    for (int n = 0; n < fc->file_count; n++) {
+        int i = (from + n) % fc->file_count;
+        const char *name = fc->files[i].name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (fc_starts_with(name, typed)) {
+            fc->selected = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A letter was typed (Latin-1, as XLookupString gives it): jump to a name
+static void fc_type(FCContext *fc, unsigned char c, Time time) {
+    size_t len = strlen(fc->typed);
+    char first[3];
+    int found;
+
+    // X times are 32 bits and wrap around
+    if ((unsigned int)(time - fc->typed_time) >= (unsigned int)FC_TYPE_MS) len = 0;
+    if (c == ' ' && len == 0) return;
+    if (len + 3 > sizeof(fc->typed)) return;
+    fc->typed_time = time;
+    if (c >= 0x80) {
+        fc->typed[len++] = (char)(0xC0 | (c >> 6));
+        fc->typed[len++] = (char)(0x80 | (c & 0x3F));
+    } else {
+        fc->typed[len++] = (char)c;
+    }
+    fc->typed[len] = '\0';
+
+    // A first letter goes on from the selected entry, so typing it again later
+    // finds the next one; more letters narrow down, so that entry may stay
+    size_t n = (unsigned char)fc->typed[0] >= 0x80 ? 2 : 1;
+    found = fc_jump(fc, fc->typed, fc->selected + (len == n));
+    if (!found) {
+        // The same letter again and again, quickly: also the next one
+        size_t i = n;
+        while (i < len && fc->typed[i] == fc->typed[i - n]) i++;
+        if (i == len) {
+            memcpy(first, fc->typed, n);
+            first[n] = '\0';
+            found = fc_jump(fc, first, fc->selected + 1);
+        }
+    }
+    snprintf(fc->message, sizeof(fc->message), "%s: %s",
+             found ? "Jump to" : "No name starts with", fc->typed);
+}
+
+// Show or leave out names that start with "."; the selection stays if it can
+static void fc_toggle_hidden(FCContext *fc) {
+    char *name = NULL;
+    int offset = fc->scroll_offset;
+    if (fc->selected < fc->file_count)
+        name = fc_strdup(fc->files[fc->selected].name);
+    fc->show_hidden = !fc->show_hidden;
+    fc_load_files(fc, fc->cwd);
+    fc->scroll_offset = offset;
+    fc_select_name(fc, name ? name : "");
+    free(name);
+}
+
+static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
+    char text[8];
+    KeySym key = NoSymbol;
+    int n = XLookupString(ev, text, sizeof(text), &key, NULL);  // minds NumLock
+    int page = fc->visible_lines > 2 ? fc->visible_lines - 1 : 1;
+    int move = 0;
+
+    if (IsModifierKey(key)) return;
     fc->message[0] = '\0';
 
-    if (key == XK_q || key == XK_Escape) {
+    switch (key) {
+    case XK_Escape:
         fc->done = 1;
         fc->canceled = 1;
         return;
+    case XK_Return:    case XK_KP_Enter:     fc_activate(fc); return;
+    case XK_BackSpace:                       fc_go_up(fc); return;
+    case XK_Up:        case XK_KP_Up:        move = -1; break;
+    case XK_Down:      case XK_KP_Down:      move = 1; break;
+    case XK_Page_Up:   case XK_KP_Page_Up:   move = -page; break;
+    case XK_Page_Down: case XK_KP_Page_Down: move = page; break;
+    case XK_Home:      case XK_KP_Home:      move = -fc->file_count; break;
+    case XK_End:       case XK_KP_End:       move = fc->file_count; break;
+    default:
+        if (ev->state & ControlMask) {
+            if (key == XK_h || key == XK_H) fc_toggle_hidden(fc);
+        } else if (!(ev->state & Mod1Mask) && n == 1 &&
+                   ((unsigned char)text[0] & 0x7F) >= 0x20 && text[0] != 0x7F) {
+            fc_type(fc, (unsigned char)text[0], ev->time);
+        }
+        return;
     }
 
-    if (key == XK_Up) {
-        if (fc->selected > 0) fc->selected--;
-    } else if (key == XK_Down) {
-        if (fc->selected < fc->file_count - 1) fc->selected++;
-    } else if (key == XK_Return) {
-        fc_activate(fc);
-    }
+    // fc_draw scrolls the selection into view
+    fc->typed[0] = '\0';
+    fc->selected += move;
+    if (fc->selected >= fc->file_count) fc->selected = fc->file_count - 1;
+    if (fc->selected < 0) fc->selected = 0;
 }
 
+// One click selects, a second one on the same entry opens it
 static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     int line_height = fc->line_height;
-    int header_height = (fc->header_text[0] != '\0')
-                      ? (line_height + FCU(fc, FC_HEADER_PADDING_Y))
-                      : 0;
-    int status_line_height = line_height + FCU(fc, FC_STATUS_PADDING_Y);
-
-    int list_y_start = header_height;
-    int usable_height = fc->height - status_line_height - header_height;
-    int rows = usable_height / line_height;
+    int list_y_start, status_line_height;
+    int rows = fc_layout(fc, &list_y_start, &status_line_height);
 
     int y_rel = ev->y - list_y_start;
     if (y_rel < 0) return; // clicked in header
@@ -999,15 +1199,17 @@ static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     if (file_idx < 0 || file_idx >= fc->file_count) return;
 
     // X times are 32 bits and wrap around
-    if (fc->clicked && (unsigned int)(ev->time - fc->click_time) <
-                       (unsigned int)FC_DOUBLE_CLICK_MS)
-        return;
-    fc->clicked = 1;
+    int is_double = fc->clicked && fc->click_index == file_idx &&
+                    (unsigned int)(ev->time - fc->click_time) <
+                    (unsigned int)FC_DOUBLE_CLICK_MS;
+    fc->clicked = !is_double;
+    fc->click_index = file_idx;
     fc->click_time = ev->time;
 
     fc->message[0] = '\0';
+    fc->typed[0] = '\0';
     fc->selected = file_idx;
-    fc_activate(fc);
+    if (is_double) fc_activate(fc);
 }
 
 // gettimeofday, not clock_gettime: that needs -lrt with older C libraries
