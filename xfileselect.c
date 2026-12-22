@@ -166,6 +166,13 @@ static int fc_font_scale = FC_FONT_SCALE;
 #define FC_RESIZE_SETTLE_MS     80
 #endif
 
+// A click within this time of the one that opened a folder is the second half
+// of a double click: ignored, or it would hit an entry in the new listing.
+// 0 = off
+#ifndef FC_DOUBLE_CLICK_MS
+#define FC_DOUBLE_CLICK_MS      250
+#endif
+
 // One directory entry. Type and size are filled in from the listing's type
 // where possible, otherwise by stat() the first time they are needed, and
 // then kept, so drawing and scrolling never touch the disk again.
@@ -173,7 +180,7 @@ typedef struct {
     char *name;
     signed char is_dir;     // 1 / 0, -1 = not known yet
     signed char stat_state; // 0 = not stat'ed yet, 1 = ok, -1 = stat failed
-    long long size;
+    long long size;         // -1 = not known
 } FCEntry;
 
 typedef struct {
@@ -215,6 +222,10 @@ typedef struct {
     FCMode mode;
     char help_text[256];
 
+    char message[256];          // error shown instead of help_text, "" = none
+    int clicked;                // click_time is set
+    Time click_time;            // last click on an entry (server time)
+
     // result
     char result_path[4096];
     int done;
@@ -229,6 +240,8 @@ static int matches_filter(FCContext *fc, const char *name, int is_dir);
 static int fc_init(FCContext *fc, const char *start_path,
                    const char *title, const char *header_text,
                    const char *filter_ext, FCMode mode, const char *help_text);
+static int fc_enter(FCContext *fc, const char *path);
+static void fc_say_error(FCContext *fc, int err, const char *what);
 static void fc_load_files(FCContext *fc, const char *path);
 static void fc_draw(FCContext *fc);
 static void fc_handle_key(FCContext *fc, XKeyEvent *ev);
@@ -262,7 +275,8 @@ static int compare_files(const void *a, const void *b) {
     int ra = strcmp(ea->name, ".") == 0 ? 0 : strcmp(ea->name, "..") == 0 ? 1 : 2;
     int rb = strcmp(eb->name, ".") == 0 ? 0 : strcmp(eb->name, "..") == 0 ? 1 : 2;
     if (ra != rb) return ra - rb;
-    return strcoll(ea->name, eb->name);
+    int c = strcoll(ea->name, eb->name);
+    return c ? c : strcmp(ea->name, eb->name);  // only equal names compare equal
 }
 
 static void fc_set_window_icon(Display *dpy, Window win) {
@@ -305,6 +319,8 @@ static int matches_filter(FCContext *fc, const char *name, int is_dir) {
             tok = strtok_r(NULL, ",", &saveptr);
             continue;
         }
+        size_t n = strlen(tok);
+        while (n > 0 && (tok[n - 1] == ' ' || tok[n - 1] == '\t')) tok[--n] = '\0';
         if (strcasecmp(ext, tok) == 0) return 1;
         tok = strtok_r(NULL, ",", &saveptr);
     }
@@ -436,17 +452,17 @@ static int fc_init(FCContext *fc, const char *start_path,
         fc->help_text[sizeof(fc->help_text) - 1] = '\0';
     }
 
-    if (start_path) {
-        if (chdir(start_path) != 0) {
-            start_path = ".";
+    // Without a usable start folder, begin somewhere rather than not at all:
+    // the working folder itself may have been deleted or unmounted
+    if (!start_path || fc_enter(fc, start_path) != 0) {
+        const char *home = getenv("HOME");
+        if (start_path) fc_say_error(fc, errno, start_path);
+        if (fc_enter(fc, ".") != 0 &&
+            (!home || fc_enter(fc, home) != 0) &&
+            fc_enter(fc, "/") != 0) {
+            fc_cleanup(fc);
+            return -1;
         }
-    } else {
-        start_path = ".";
-    }
-
-    if (!getcwd(fc->cwd, sizeof(fc->cwd))) {
-        fc_cleanup(fc);
-        return -1;
     }
 
     fc_load_files(fc, fc->cwd);
@@ -457,10 +473,54 @@ static int fc_init(FCContext *fc, const char *start_path,
     return 0;
 }
 
+// Show an error in the status line until the next key or click
+static void fc_say_error(FCContext *fc, int err, const char *what) {
+    snprintf(fc->message, sizeof(fc->message), "%s: %.150s", strerror(err), what);
+}
+
 // dir + "/" + name into out; 0 if it fits, -1 if the path is too long
 static int fc_join(char *out, size_t size, const char *dir, const char *name) {
-    int n = snprintf(out, size, "%s/%s", dir, name);
+    const char *sep = strcmp(dir, "/") == 0 ? "" : "/";
+    int n = snprintf(out, size, "%s%s%s", dir, sep, name);
     return (n < 0 || (size_t)n >= size) ? -1 : 0;
+}
+
+// Make path the current folder; -1 (errno set) if that is not possible.
+// path must not point into fc.
+static int fc_enter(FCContext *fc, const char *path) {
+    char real[sizeof(fc->cwd)];
+
+    if (chdir(path) != 0) return -1;
+    // getcwd() can fail, or give "(unreachable)/..." with an older glibc, on
+    // a mount that was detached or moved; the path used is right then too
+    if (getcwd(real, sizeof(real)) && real[0] == '/') {
+        strcpy(fc->cwd, real);
+    } else if (path[0] == '/' && strlen(path) < sizeof(fc->cwd)) {
+        strcpy(fc->cwd, path);
+    } else {
+        errno = ENOENT;
+        return -1;
+    }
+    return 0;
+}
+
+// To the parent folder. It is taken from the path, not from "..", so this
+// also works when the current folder has been deleted or unmounted; a parent
+// that is gone (or closed to us) as well is skipped.
+static void fc_go_up(FCContext *fc) {
+    char path[sizeof(fc->cwd)];
+    strcpy(path, fc->cwd);
+
+    do {
+        char *slash = strrchr(path, '/');
+        if (!slash || slash == path) strcpy(path, "/");
+        else *slash = '\0';
+        if (fc_enter(fc, path) == 0) {
+            fc_load_files(fc, fc->cwd);
+            return;
+        }
+    } while (path[1] != '\0');
+    fc_say_error(fc, errno, path);
 }
 
 // ----------------------------
@@ -472,7 +532,7 @@ static int fc_join(char *out, size_t size, const char *dir, const char *name) {
 // uClibc built without UCLIBC_HAS_LFS has no 64-bit variant at all. So on
 // Linux folders are read with the getdents64 system call (Linux 2.4 on),
 // which always gives 64-bit inode numbers and the entry type, and a stat()
-// that overflows is answered with open() (folder or not) and lseek() (size).
+// that overflows is repeated with the stat64 system call (see fc_stat).
 // The same approach as in tinyplayx; identifiers here are fc_ only, so a
 // program that wraps opendir()/stat() itself before including this file
 // still builds.
@@ -500,13 +560,14 @@ static FCDir *fc_dir_open(const char *path) {
     if (fd < 0) return NULL;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     FCDir *d = malloc(sizeof(*d));
-    if (!d) { close(fd); return NULL; }
+    if (!d) { close(fd); errno = ENOMEM; return NULL; }
     d->fd = fd;
     d->pos = d->len = 0;
     return d;
 }
 
-// Next entry name (valid until the next call) and its FC_DT_* type
+// Next entry name (valid until the next call) and its FC_DT_* type.
+// NULL with errno 0 at the end, with errno set if reading failed.
 static const char *fc_dir_next(FCDir *d, int *type) {
     // struct linux_dirent64: u64 d_ino, s64 d_off, u16 d_reclen,
     // u8 d_type, char d_name[] (0-terminated)
@@ -514,14 +575,22 @@ static const char *fc_dir_next(FCDir *d, int *type) {
     const char *r;
 
     if (d->pos >= d->len) {
-        long n = syscall(SYS_getdents64, d->fd, d->u.buf, sizeof(d->u.buf));
+        long n;
+        do {
+            errno = 0;
+            n = syscall(SYS_getdents64, d->fd, d->u.buf, sizeof(d->u.buf));
+        } while (n < 0 && errno == EINTR);  // FUSE and network file systems
         if (n <= 0) return NULL;
         d->len = (int)n;
         d->pos = 0;
     }
     r = d->u.buf + d->pos;
     memcpy(&reclen, r + 16, sizeof(reclen));
-    if (reclen < 20 || d->pos + reclen > d->len) { d->len = 0; return NULL; }
+    if (reclen < 20 || d->pos + reclen > d->len) {
+        d->len = 0;
+        errno = EIO;
+        return NULL;
+    }
     d->pos += reclen;
     *type = (unsigned char)r[18];
     return r + 19;
@@ -538,7 +607,9 @@ typedef DIR FCDir;
 static FCDir *fc_dir_open(const char *path) { return opendir(path); }
 
 static const char *fc_dir_next(FCDir *d, int *type) {
-    struct dirent *e = readdir(d);
+    struct dirent *e;
+    errno = 0;
+    e = readdir(d);
     if (!e) return NULL;
     *type = FC_DT_UNKNOWN;
 #ifdef _DIRENT_HAVE_D_TYPE
@@ -552,48 +623,44 @@ static const char *fc_dir_next(FCDir *d, int *type) {
 static void fc_dir_close(FCDir *d) { closedir(d); }
 #endif
 
-// Is the open fd a folder? 1 yes, 0 no, -1 can't tell
-static int fc_fd_is_dir(int fd) {
-#ifdef FC_GETDENTS64
-    // Listing works only on a folder; anything else gives ENOTDIR. Needs no
-    // O_DIRECTORY, which the C library may not define (see above).
-    union { char buf[1024]; long long align; } u;
-    if (syscall(SYS_getdents64, fd, u.buf, sizeof(u.buf)) >= 0) return 1;
-    return errno == ENOTDIR ? 0 : -1;
-#else
-    (void)fd;
-    return -1;
-#endif
-}
+// Folder or not, and the size (-1 = not known). Like stat(), but an EOVERFLOW
+// (inode number or size too big for a 32-bit struct stat) is worked around.
+// Nothing is opened for this: that needs read permission, and opening a
+// device or pipe just to list it can have side effects.
+static int fc_stat(const char *path, int *is_dir, long long *size) {
+    struct stat st;
+    char buf[4096 + 2];
+    int n;
 
-// stat(), but an EOVERFLOW (inode number or size too big for a 32-bit
-// struct stat) still tells folder from file, and the size where it fits
-static int fc_stat(const char *path, struct stat *st) {
-    int fd, is_dir;
-    off_t end;
-
-    if (stat(path, st) == 0) return 0;
+    if (stat(path, &st) == 0) {
+        *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        *size = (long long)st.st_size;
+        return 0;
+    }
     if (errno != EOVERFLOW) return -1;
 
-    memset(st, 0, sizeof(*st));
-    if ((fd = open(path, O_RDONLY | O_NONBLOCK)) < 0) return -1;
-    is_dir = fc_fd_is_dir(fd);
-#ifdef O_DIRECTORY
-    if (is_dir < 0) {   // other systems: try again as a folder
-        int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK);
-        is_dir = dfd >= 0;
-        if (dfd >= 0) close(dfd);
+#if defined(__linux__) && defined(__i386__) && defined(SYS_stat64)
+    {
+        // The kernel's own struct stat64 (96 bytes, Linux 2.4 on), whatever
+        // the C library offers: u32 st_mode at 16, s64 st_size at 44
+        union { char buf[128]; long long align; } u;
+        unsigned int mode;
+        if (syscall(SYS_stat64, path, u.buf) == 0) {
+            memcpy(&mode, u.buf + 16, sizeof(mode));
+            memcpy(size, u.buf + 44, sizeof(*size));
+            *is_dir = S_ISDIR(mode) ? 1 : 0;
+            return 0;
+        }
     }
 #endif
-    if (is_dir < 0) { close(fd); return -1; }
-    if (is_dir) {
-        st->st_mode = S_IFDIR | 0755;
-    } else {
-        end = lseek(fd, 0, SEEK_END);
-        st->st_mode = S_IFREG | 0644;
-        st->st_size = end > 0 ? end : 0;
-    }
-    close(fd);
+
+    // Elsewhere: "name/" exists only if name is a folder
+    n = snprintf(buf, sizeof(buf), "%s/", path);
+    if (n < 0 || (size_t)n >= sizeof(buf)) { errno = ENAMETOOLONG; return -1; }
+    *size = -1;
+    if (access(buf, F_OK) == 0) *is_dir = 1;
+    else if (errno == ENOTDIR) *is_dir = 0;
+    else return -1;
     return 0;
 }
 
@@ -602,16 +669,16 @@ static void fc_entry_stat(FCContext *fc, FCEntry *e) {
     if (e->stat_state != 0) return;
 
     char full[4096];
-    struct stat st;
-    if (fc_join(full, sizeof(full), fc->cwd, e->name) == 0 &&
-        fc_stat(full, &st) == 0) {
+    int is_dir;
+    if (fc_join(full, sizeof(full), fc->cwd, e->name) != 0) {
+        errno = ENAMETOOLONG;
+    } else if (fc_stat(full, &is_dir, &e->size) == 0) {
         e->stat_state = 1;
-        e->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
-        e->size = (long long)st.st_size;
-    } else {
-        e->stat_state = -1;
-        if (e->is_dir < 0) e->is_dir = 0;
+        e->is_dir = (signed char)is_dir;
+        return;
     }
+    e->stat_state = -1;
+    if (e->is_dir < 0) e->is_dir = 0;
 }
 
 static int fc_entry_is_dir(FCContext *fc, FCEntry *e) {
@@ -660,11 +727,16 @@ static void fc_load_files(FCContext *fc, const char *path) {
     fc_add_entry(fc, "..", 1);  // always there, also if the folder can't be read
 
     FCDir *dir = fc_dir_open(path);
-    if (!dir) return;
+    if (!dir) {
+        fc_say_error(fc, errno, path);  // or it would look like an empty folder
+        return;
+    }
 
     const char *name;
-    int type;
-    while ((name = fc_dir_next(dir, &type))) {
+    int type, err = 0;
+    for (;;) {
+        name = fc_dir_next(dir, &type);
+        if (!name) { err = errno; break; }
         if (name[0] == '.' && (name[1] == '\0' ||
                                (name[1] == '.' && name[2] == '\0')))
             continue;
@@ -675,7 +747,7 @@ static void fc_load_files(FCContext *fc, const char *path) {
         int is_dir = -1;
         if (type == FC_DT_DIR) is_dir = 1;
         else if (type != FC_DT_UNKNOWN && type != FC_DT_LNK) is_dir = 0;
-        if (fc_add_entry(fc, name, is_dir) != 0) break;
+        if (fc_add_entry(fc, name, is_dir) != 0) { err = ENOMEM; break; }
 
         // Only a filter needs the type now; without one, nothing is stat'ed
         // here at all - sizes are looked up for the rows that get drawn.
@@ -689,7 +761,19 @@ static void fc_load_files(FCContext *fc, const char *path) {
     }
 
     fc_dir_close(dir);
+    if (err) fc_say_error(fc, err, path);   // the listing is not complete
     qsort(fc->files, fc->file_count, sizeof(FCEntry), compare_files);
+
+    // Some union file systems, and folders that change while they are read,
+    // can give the same name twice
+    int kept = 0;
+    for (int i = 0; i < fc->file_count; i++) {
+        if (kept > 0 && strcmp(fc->files[kept - 1].name, fc->files[i].name) == 0)
+            free(fc->files[i].name);
+        else
+            fc->files[kept++] = fc->files[i];
+    }
+    fc->file_count = kept;
 }
 
 static void fc_draw(FCContext *fc) {
@@ -715,12 +799,19 @@ static void fc_draw(FCContext *fc) {
         fc->scroll_offset = 0;
         fc->selected = 0;
     } else {
+        if (fc->selected >= fc->file_count)
+            fc->selected = fc->file_count - 1;
+        // The selected entry is always on screen, so Enter never acts on
+        // something that can't be seen
+        if (fc->visible_lines > 0 &&
+            fc->selected >= fc->scroll_offset + fc->visible_lines)
+            fc->scroll_offset = fc->selected - fc->visible_lines + 1;
+        if (fc->selected < fc->scroll_offset)
+            fc->scroll_offset = fc->selected;
         if (fc->scroll_offset > fc->file_count - fc->visible_lines)
             fc->scroll_offset = fc->file_count - fc->visible_lines;
         if (fc->scroll_offset < 0)
             fc->scroll_offset = 0;
-        if (fc->selected >= fc->file_count)
-            fc->selected = fc->file_count - 1;
     }
     
     unsigned long sep_color = fc->sep_color;
@@ -766,8 +857,10 @@ static void fc_draw(FCContext *fc) {
         } else if (e->stat_state > 0) {
             if (e->is_dir) {
                 snprintf(info, sizeof(info), "<DIR>");
-            } else {
+            } else if (e->size >= 0) {
                 snprintf(info, sizeof(info), "%lld bytes", e->size);
+            } else {
+                snprintf(info, sizeof(info), "?");
             }
         } else {
             snprintf(info, sizeof(info), "?");
@@ -792,7 +885,7 @@ static void fc_draw(FCContext *fc) {
     XFillRectangle(fc->dpy, d, fc->gc,
                    0, status_y, fc->width, status_line_height);
     xbf_draw_fit(fc->txt, d, FCU(fc, 10), fc->height - FCU(fc, 6), fc->status_fg,
-                 fc->help_text, fc->width - FCU(fc, 20), XBF_CUT_END);
+                 fc->message[0] ? fc->message : fc->help_text, fc->width - FCU(fc, 20), XBF_CUT_END);
                 
     // Finally copy to window
     XCopyArea(fc->dpy, d, fc->win, fc->gc,
@@ -806,28 +899,69 @@ static void fc_activate(FCContext *fc) {
 
     FCEntry *e = &fc->files[fc->selected];
     char path[4096];
+    int is_dir;
+    long long size;
 
     if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
+        if (fc_stat(fc->cwd, &is_dir, &size) != 0) {    // deleted, unmounted
+            fc_say_error(fc, errno, fc->cwd);
+            return;
+        }
         strcpy(fc->result_path, fc->cwd);   // both are 4096 bytes
         fc->done = 1;
         fc->canceled = 0;
         return;
     }
 
-    if (fc_join(path, sizeof(path), fc->cwd, e->name) != 0) return;   // too long
+    if (strcmp(e->name, "..") == 0) {
+        fc_go_up(fc);
+        return;
+    }
 
-    if (fc_entry_is_dir(fc, e)) {
-        if (chdir(path) == 0 && getcwd(fc->cwd, sizeof(fc->cwd)))
+    if (fc_join(path, sizeof(path), fc->cwd, e->name) != 0) {
+        fc_say_error(fc, ENAMETOOLONG, e->name);
+        return;
+    }
+
+    // Look again: it may be gone, or something else by now
+    e->stat_state = 0;
+    fc_entry_stat(fc, e);
+
+    if (e->is_dir > 0) {
+        if (fc_enter(fc, path) == 0)
             fc_load_files(fc, fc->cwd);
+        else
+            fc_say_error(fc, errno, e->name);
     } else if (fc->mode == FC_MODE_FILE) {
+        if (e->stat_state < 0) {            // e.g. a broken symlink
+            fc_say_error(fc, errno, e->name);
+            return;
+        }
         strcpy(fc->result_path, path);      // fits: same size as path
         fc->done = 1;
         fc->canceled = 0;
     }
 }
 
+// Mouse wheel. The selection moves along where it would leave the window.
+static void fc_scroll(FCContext *fc, int delta) {
+    int max = fc->file_count - fc->visible_lines;
+    int offset = fc->scroll_offset + delta;
+
+    if (fc->visible_lines <= 0) return;
+    if (offset > max) offset = max;
+    if (offset < 0) offset = 0;
+    fc->scroll_offset = offset;
+    if (fc->selected < offset)
+        fc->selected = offset;
+    if (fc->selected >= offset + fc->visible_lines)
+        fc->selected = offset + fc->visible_lines - 1;
+}
+
 static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
     KeySym key = XLookupKeysym(ev, 0);
+
+    fc->message[0] = '\0';
 
     if (key == XK_q || key == XK_Escape) {
         fc->done = 1;
@@ -836,16 +970,9 @@ static void fc_handle_key(FCContext *fc, XKeyEvent *ev) {
     }
 
     if (key == XK_Up) {
-        if (fc->selected > 0) {
-            fc->selected--;
-            if (fc->selected < fc->scroll_offset) fc->scroll_offset--;
-        }
+        if (fc->selected > 0) fc->selected--;
     } else if (key == XK_Down) {
-        if (fc->selected < fc->file_count - 1) {
-            fc->selected++;
-            if (fc->selected >= fc->scroll_offset + fc->visible_lines)
-                fc->scroll_offset++;
-        }
+        if (fc->selected < fc->file_count - 1) fc->selected++;
     } else if (key == XK_Return) {
         fc_activate(fc);
     }
@@ -871,6 +998,14 @@ static void fc_handle_click(FCContext *fc, XButtonEvent *ev) {
     int file_idx = idx + fc->scroll_offset;
     if (file_idx < 0 || file_idx >= fc->file_count) return;
 
+    // X times are 32 bits and wrap around
+    if (fc->clicked && (unsigned int)(ev->time - fc->click_time) <
+                       (unsigned int)FC_DOUBLE_CLICK_MS)
+        return;
+    fc->clicked = 1;
+    fc->click_time = ev->time;
+
+    fc->message[0] = '\0';
     fc->selected = file_idx;
     fc_activate(fc);
 }
@@ -956,10 +1091,9 @@ static void fc_run(FCContext *fc) {
             if (ev.xbutton.button == Button1) {
                 fc_handle_click(fc, &ev.xbutton);
             } else if (ev.xbutton.button == Button4) {
-                if (fc->scroll_offset > 0) fc->scroll_offset--;
+                fc_scroll(fc, -1);
             } else if (ev.xbutton.button == Button5) {
-                if (fc->scroll_offset < fc->file_count - fc->visible_lines)
-                    fc->scroll_offset++;
+                fc_scroll(fc, 1);
             }
             need_draw = 1;
             break;
