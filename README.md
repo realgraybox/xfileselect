@@ -32,7 +32,7 @@ int main(void) {
         "Select a MIDI file",         // header text (shown above file list)
         ".mid,.midi,.cmf",            // extension filter (NULL or "" => all)
         FC_MODE_FILE,                 // FC_MODE_FILE or FC_MODE_DIR
-        "[q/Esc]: Cancel [Enter]: Open"  // status/help line
+        "[Esc]: Cancel [Enter]: Open"    // status/help line
     );
 
     if (path) {
@@ -74,17 +74,29 @@ shown (`..` should lead to the nearest parent still there).
 
 - **Modes**
   - `FC_MODE_FILE`: navigate directories, select a file.
-  - `FC_MODE_DIR`: navigate directories, select a directory. Enter/click opens a
-    directory; the `.` entry at the top ("<choose this folder>") selects the one shown.
+  - `FC_MODE_DIR`: navigate directories, select a directory. Only directories are
+    listed; `[Choose this folder]` at the top selects the one shown.
+- **Keys and mouse**
+
+  | Action | Input |
+  |---|---|
+  | Move | Up/Down, Page Up/Down, Home/End, mouse wheel |
+  | Select | click |
+  | Open a folder or choose a file | Enter, or double click (`FC_DOUBLE_CLICK_MS`, default 400) |
+  | Up one folder (the one left is selected) | Backspace, or open `..` |
+  | Jump to a name | type its first letters (`FC_TYPE_MS`, default 1000 between letters); the same letter again finds the next |
+  | Show or hide names starting with `.` | Ctrl+H (hidden at first) |
+  | Cancel | Esc |
+
+- **Listing**: the current path is shown above the list, directories come before
+  files, and what is left out is counted at the right ("12 files not shown,
+  3 hidden").
 - **Large directories**: no limit on the number of entries; file sizes are read
   only for the rows on screen. A resize is redrawn once the size has settled
   (`FC_RESIZE_SETTLE_MS`, default 80).
 - **Errors** (a folder that can't be read or opened, a file that is gone) are
   shown in the status line until the next key or click. If the start folder
   can't be used, the dialog opens in the current folder, `$HOME` or `/`.
-- **Double clicks**: one click opens or selects; a second click within
-  `FC_DOUBLE_CLICK_MS` (default 250, 0 = off) is ignored, so a double click on
-  a folder does not hit an entry inside it.
 - **Filtering**
   - Comma-separated extensions, e.g. `".mid,.midi,.cmf"`.
   - Directories are always shown.

@@ -5,8 +5,8 @@
 //   ./example_dir                      from the current folder
 //   ./example_dir -s 2 /usr            double size
 //
-// Enter or click opens a folder; the "." entry at the top chooses the folder
-// being shown. Files are listed too, but can't be chosen.
+// Enter or double click opens a folder; "[Choose this folder]" at the top
+// chooses the one being shown. Files are not listed, only counted.
 //
 // Prints the chosen path; the exit status is 0 if one was chosen, else 1.
 
@@ -33,9 +33,9 @@ int main(int argc, char **argv) {
         optind < argc ? argv[optind] : NULL,    // start_path (NULL = current folder)
         "Example - Choose Folder",              // title (WM)
         "Select a folder",                      // header_text (shown above the list)
-        NULL,                                   // filter_ext (NULL = show all files)
+        NULL,                                   // filter_ext (not used for folders)
         FC_MODE_DIR,                            // mode
-        "[q/Esc]: Cancel [Enter/Click]: Open folder, \".\" chooses it"  // help_text
+        NULL                                    // help_text (NULL = default)
     );
 
     if (!path) {
