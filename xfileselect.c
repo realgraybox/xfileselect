@@ -34,6 +34,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/cursorfont.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -176,6 +177,15 @@ static int fc_font_scale = FC_FONT_SCALE;
 #define FC_TYPE_MS              1000
 #endif
 
+// Reading a folder that takes longer than this counts as slow: keys and clicks
+// from the meantime are dropped (except Esc), as they were meant for the old list
+#ifndef FC_BUSY_MS
+#define FC_BUSY_MS              200
+#endif
+#ifndef FC_BUSY_TEXT
+#define FC_BUSY_TEXT            "Please wait ..."
+#endif
+
 // One directory entry. The type comes from the listing where possible,
 // otherwise from stat(); the size from stat() the first time it is drawn, and
 // then kept, so drawing and scrolling never touch the disk again.
@@ -234,6 +244,11 @@ typedef struct {
     int click_index;            // the entry last clicked
     Time click_time;            // and when (server time)
 
+    int busy;                   // the "please wait" line is shown
+    long long busy_since;       // start of the work (fc_now_ms)
+    long long busy_shown;       // last update of the line
+    Cursor busy_cursor;
+
     char typed[64];             // letters typed to jump to a name (UTF-8)
     Time typed_time;
 
@@ -254,6 +269,10 @@ static int fc_init(FCContext *fc, const char *start_path,
 static int fc_enter(FCContext *fc, const char *path);
 static void fc_say_error(FCContext *fc, int err, const char *what);
 static void fc_load_files(FCContext *fc, const char *path);
+static long long fc_now_ms(void);
+static void fc_wait_shown(FCContext *fc);
+static void fc_busy_begin(FCContext *fc);
+static void fc_busy_tick(FCContext *fc, int count);
 static void fc_draw(FCContext *fc);
 static void fc_handle_key(FCContext *fc, XKeyEvent *ev);
 static void fc_handle_click(FCContext *fc, XButtonEvent *ev);
@@ -463,6 +482,10 @@ static int fc_init(FCContext *fc, const char *start_path,
         fc->help_text[sizeof(fc->help_text) - 1] = '\0';
     }
 
+    // The start folder can be slow as well
+    fc_wait_shown(fc);
+    fc_busy_begin(fc);
+
     // Without a usable start folder, begin somewhere rather than not at all:
     // the working folder itself may have been deleted or unmounted
     if (!start_path || fc_enter(fc, start_path) != 0) {
@@ -477,10 +500,6 @@ static int fc_init(FCContext *fc, const char *start_path,
     }
 
     fc_load_files(fc, fc->cwd);
-    fc->done = 0;
-    fc->canceled = 0;
-    fc->result_path[0] = '\0';
-
     return 0;
 }
 
@@ -536,6 +555,7 @@ static void fc_go_up(FCContext *fc) {
     char path[sizeof(fc->cwd)];
     char left[sizeof(fc->cwd)];
     strcpy(path, fc->cwd);
+    fc_busy_begin(fc);
 
     do {
         char *slash = strrchr(path, '/');
@@ -769,6 +789,8 @@ static void fc_load_files(FCContext *fc, const char *path) {
     for (;;) {
         name = fc_dir_next(dir, &type);
         if (!name) { err = errno; break; }
+        fc_busy_tick(fc, fc->file_count);
+        if (fc->done) break;    // canceled
         if (name[0] == '.' && (name[1] == '\0' ||
                                (name[1] == '.' && name[2] == '\0')))
             continue;
@@ -853,6 +875,95 @@ static void fc_format_skipped(FCContext *fc, char *out, size_t n) {
     snprintf(out, n, "%s%s%s", files, files[0] && hidden[0] ? ", " : "", hidden);
 }
 
+static void fc_draw_status(FCContext *fc, const char *text) {
+    int h = fc->line_height + FCU(fc, FC_STATUS_PADDING_Y);
+    XSetForeground(fc->dpy, fc->gc, fc->status_bg);
+    XFillRectangle(fc->dpy, fc->back_pixmap, fc->gc,
+                   0, fc->height - h, fc->width, h);
+    xbf_draw_fit(fc->txt, fc->back_pixmap, FCU(fc, 10), fc->height - FCU(fc, 6),
+                 fc->status_fg, text, fc->width - FCU(fc, 20), XBF_CUT_END);
+}
+
+// ----------------------------
+// Slow drives
+// ----------------------------
+// A drive that has to spin up, or a network that hangs, blocks inside a system
+// call, so "please wait" is put on screen before the work begins. With a fast
+// drive the next fc_draw replaces it at once.
+
+static void fc_busy_show(FCContext *fc, const char *text) {
+    int h = fc->line_height + FCU(fc, FC_STATUS_PADDING_Y);
+    fc_draw_status(fc, text);
+    XCopyArea(fc->dpy, fc->back_pixmap, fc->win, fc->gc,
+              0, fc->height - h, fc->width, h, 0, fc->height - h);
+    XFlush(fc->dpy);
+    fc->busy_shown = fc_now_ms();
+}
+
+static void fc_busy_begin(FCContext *fc) {
+    if (fc->busy) return;
+    fc->busy = 1;
+    fc->busy_since = fc_now_ms();
+    if (!fc->busy_cursor)
+        fc->busy_cursor = XCreateFontCursor(fc->dpy, XC_watch);
+    XDefineCursor(fc->dpy, fc->win, fc->busy_cursor);
+    fc_busy_show(fc, FC_BUSY_TEXT);
+}
+
+// Drop the keys and clicks that are waiting, but do what Esc and the window's
+// close button ask for
+static void fc_drop_input(FCContext *fc) {
+    XEvent ev;
+    while (XCheckWindowEvent(fc->dpy, fc->win, KeyPressMask | ButtonPressMask, &ev)) {
+        if (ev.type == KeyPress && XLookupKeysym(&ev.xkey, 0) == XK_Escape)
+            fc->done = fc->canceled = 1;
+    }
+    while (XCheckTypedWindowEvent(fc->dpy, fc->win, ClientMessage, &ev)) {
+        if ((Atom)ev.xclient.data.l[0] == fc->wm_delete_window)
+            fc->done = fc->canceled = 1;
+    }
+}
+
+// Call now and then during the work: shows that it goes on, and lets Esc
+// cancel (fc->done is set then). count = names read so far, 0 = no number
+static void fc_busy_tick(FCContext *fc, int count) {
+    char text[128];
+    long long now = fc_now_ms();
+    if (now - fc->busy_since < FC_BUSY_MS || now - fc->busy_shown < FC_BUSY_MS)
+        return;
+    if (count > 0)
+        snprintf(text, sizeof(text), "%s %d", FC_BUSY_TEXT, count);
+    else
+        snprintf(text, sizeof(text), "%s", FC_BUSY_TEXT);
+    fc_busy_show(fc, text);
+    fc_drop_input(fc);
+}
+
+// Call when the result of the work has been drawn
+static void fc_busy_end(FCContext *fc) {
+    if (!fc->busy) return;
+    if (fc_now_ms() - fc->busy_since >= FC_BUSY_MS) {
+        XSync(fc->dpy, False);      // events still on their way
+        fc_drop_input(fc);
+    }
+    XUndefineCursor(fc->dpy, fc->win);
+    XFlush(fc->dpy);
+    fc->busy = 0;
+}
+
+// Wait until the new window is on screen, or what is drawn there is lost; not
+// for long, as it may never be (e.g. started on another desktop)
+static void fc_wait_shown(FCContext *fc) {
+    XEvent ev;
+    long long start = fc_now_ms(), gone = 0;
+    while (!XCheckTypedWindowEvent(fc->dpy, fc->win, Expose, &ev)) {
+        struct pollfd pfd = { ConnectionNumber(fc->dpy), POLLIN, 0 };
+        if (gone < 0 || gone >= 500) return;    // < 0: clock was set back
+        poll(&pfd, 1, (int)(500 - gone));
+        gone = fc_now_ms() - start;
+    }
+}
+
 static void fc_draw(FCContext *fc) {
     //XClearWindow(fc->dpy, fc->win);
     Drawable d = fc->back_pixmap;
@@ -917,7 +1028,8 @@ static void fc_draw(FCContext *fc) {
 
     int list_y_start = header_height;
 
-    // Draw file list
+    // Draw file list. Looking up the sizes can be slow too.
+    long long start = fc_now_ms();
     for (int i = 0; i < fc->visible_lines; i++) {
         int file_index = i + fc->scroll_offset;
         if (file_index >= fc->file_count) break;
@@ -938,6 +1050,14 @@ static void fc_draw(FCContext *fc) {
         char info[64] = "";
         const char *label = e->name;
         fc_entry_stat(fc, e);   // no-op after the first time
+        if (fc_now_ms() - start >= FC_BUSY_MS) {
+            if (!fc->busy) {
+                fc_busy_begin(fc);
+                fc->busy_since = start;
+            }
+            fc_busy_tick(fc, 0);
+            if (fc->done) return;   // canceled
+        }
         if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
             label = "[Choose this folder]";
         } else if (e->stat_state > 0) {
@@ -983,12 +1103,8 @@ static void fc_draw(FCContext *fc) {
                    0, status_y - 1, fc->width, 1);
 
     // Draw status line
-    XSetForeground(fc->dpy, fc->gc, fc->status_bg);
-    XFillRectangle(fc->dpy, d, fc->gc,
-                   0, status_y, fc->width, status_line_height);
-    xbf_draw_fit(fc->txt, d, FCU(fc, 10), fc->height - FCU(fc, 6), fc->status_fg,
-                 fc->message[0] ? fc->message : fc->help_text, fc->width - FCU(fc, 20), XBF_CUT_END);
-                
+    fc_draw_status(fc, fc->message[0] ? fc->message : fc->help_text);
+
     // Finally copy to window
     XCopyArea(fc->dpy, d, fc->win, fc->gc,
               0, 0, fc->width, fc->height, 0, 0);
@@ -1003,6 +1119,8 @@ static void fc_activate(FCContext *fc) {
     char path[4096];
     int is_dir;
     long long size;
+
+    fc_busy_begin(fc);
 
     if (fc->mode == FC_MODE_DIR && strcmp(e->name, ".") == 0) {
         if (fc_stat(fc->cwd, &is_dir, &size) != 0) {    // deleted, unmounted
@@ -1137,6 +1255,7 @@ static void fc_toggle_hidden(FCContext *fc) {
     if (fc->selected < fc->file_count)
         name = fc_strdup(fc->files[fc->selected].name);
     fc->show_hidden = !fc->show_hidden;
+    fc_busy_begin(fc);
     fc_load_files(fc, fc->cwd);
     fc->scroll_offset = offset;
     fc_select_name(fc, name ? name : "");
@@ -1242,8 +1361,10 @@ static void fc_run(FCContext *fc) {
 
     XEvent ev;
     while (!fc->done) {
-        if (XPending(fc->dpy) == 0) {
-            if (resize_pending) {
+        // A folder was read: show it now, before looking at any more input
+        if (fc->busy) need_draw = 1;
+        if (fc->busy || XPending(fc->dpy) == 0) {
+            if (resize_pending && !fc->busy) {
                 long long left = resize_deadline - fc_now_ms();
                 if (left > FC_RESIZE_SETTLE_MS) left = 0;  // clock was set back
                 if (left > 0) {
@@ -1261,6 +1382,8 @@ static void fc_run(FCContext *fc) {
             if (need_draw) {
                 fc_draw(fc);
                 need_draw = 0;
+                fc_busy_end(fc);
+                if (fc->done) break;    // Esc while it was slow
             }
         }
 
