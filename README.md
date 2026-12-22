@@ -95,6 +95,9 @@ shown (`..` should lead to the nearest parent still there).
 - **Large directories**: no limit on the number of entries; file sizes are read
   only for the rows on screen. A resize is redrawn once the size has settled
   (`FC_RESIZE_SETTLE_MS`, default 80).
+- **Slow drives**: "Please wait ..." is shown (`FC_BUSY_TEXT`) while a folder is
+  read, with the number of names so far. If it takes longer than `FC_BUSY_MS`
+  (default 200), keys and clicks made in the meantime are ignored, except Esc.
 - **Errors** (a folder that can't be read or opened, a file that is gone) are
   shown in the status line until the next key or click. If the start folder
   can't be used, the dialog opens in the current folder, `$HOME` or `/`.
